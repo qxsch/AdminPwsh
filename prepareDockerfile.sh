@@ -17,6 +17,7 @@ Options:
   --skipModulePnP           Skip installing the PnP.PowerShell module.
   --skipAzureCLiInstallation  Skip installing the Azure CLI.
   --skipOpentofuInstallation  Skip installing OpenTofu.
+  --skipLocalModules        Skip copying the local ./modules folder into the image.
   -h, --help                Show this help and exit.
 EOF
 }
@@ -33,6 +34,7 @@ SKIP_MODULE_SHAREPOINT=false
 SKIP_MODULE_PNP=false
 SKIP_AZURECLI_INSTALL=false
 SKIP_OPENTOFU_INSTALL=false
+SKIP_LOCAL_MODULES=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -81,6 +83,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skipOpentofuInstallation)
             SKIP_OPENTOFU_INSTALL=true
+            shift
+            ;;
+        --skipLocalModules)
+            SKIP_LOCAL_MODULES=true
             shift
             ;;
         -h|--help)
@@ -149,7 +155,7 @@ if ((${#modules_to_install[@]} > 0)); then
     install_command_line=''
     for cmd in "${install_commands[@]}"; do
         if [[ -n "$install_command_line" ]]; then
-            install_command_line+=' && \\'
+            install_command_line+=' && \'
             install_command_line+=$'\n    '
         fi
         install_command_line+="$cmd"
@@ -177,6 +183,19 @@ if [[ "$SKIP_OPENTOFU_INSTALL" == false ]]; then
     lines+=('    chmod +x install-opentofu.sh && \')
     lines+=('    ./install-opentofu.sh --install-method deb && \')
     lines+=('    rm -f install-opentofu.sh')
+fi
+
+if [[ "$SKIP_LOCAL_MODULES" == false ]]; then
+    local_modules_path="$(dirname "$DOCKERFILE_PATH")/modules"
+    if [[ ! -d "$local_modules_path" ]]; then
+        printf 'Warning: Skipping local modules: %s does not exist.\n' "$local_modules_path" >&2
+    elif [[ -z "$(find "$local_modules_path" -mindepth 1 -maxdepth 1 -type d -print -quit)" ]]; then
+        printf 'Warning: Skipping local modules: %s does not contain any module folder.\n' "$local_modules_path" >&2
+    else
+        lines+=('')
+        lines+=('# install local powershell modules (on PSModulePath, so they are auto-imported)')
+        lines+=('COPY modules/ /usr/local/share/powershell/Modules/')
+    fi
 fi
 
 lines+=('')

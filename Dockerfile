@@ -23,5 +23,8 @@ RUN curl --proto "=https" --tlsv1.2 -fsSL https://get.opentofu.org/install-opent
     ./install-opentofu.sh --install-method deb && \
     rm -f install-opentofu.sh
 
+# install local powershell modules (on PSModulePath, so they are auto-imported)
+COPY modules/ /usr/local/share/powershell/Modules/
+
 
 CMD [ "pwsh" ]

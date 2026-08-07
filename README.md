@@ -101,6 +101,9 @@ docker run -it -v '.\:/app' --rm  "adminpwsh:latest"
 | `-skipModulePnP` | Skip installing PnP.PowerShell. | `False` |
 | `-skipOpentofuInstallation` | Do not install OpenTofu/Terraform tooling. | `False` |
 | `-skipAzureCliInstallation` | Do not install Azure CLI tooling. | `False` |
+| `-skipLocalModules` | Do not copy the local `modules` folder into the image. | `False` |
 
 By default all common admin modules plus Bicep and OpenTofu are present; combine the switches above to trim the image or focus on the tooling you need.
+
+Every module folder inside the `modules` directory is copied into `/usr/local/share/powershell/Modules/` in the image, which is part of `$env:PSModulePath`, so those modules are auto-imported on first use.
 

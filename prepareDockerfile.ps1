@@ -13,7 +13,9 @@ param(
     [switch]$skipModulePnP,
     [switch]$skipAzureCLiInstallation,
 
-    [switch]$skipOpentofuInstallation
+    [switch]$skipOpentofuInstallation,
+
+    [switch]$skipLocalModules
 )
 
 if([string]::IsNullOrEmpty($dockerfilePath)) {
@@ -83,6 +85,24 @@ if(-not $skipOpentofuInstallation) {
     $lines += '    chmod +x install-opentofu.sh && \'
     $lines += '    ./install-opentofu.sh --install-method deb && \'
     $lines += '    rm -f install-opentofu.sh'
+}
+
+# install the local modules folder
+if(-not $skipLocalModules) {
+    $localModulesPath = Join-Path (Split-Path -Parent $dockerfilePath) "modules"
+    if(Test-Path -Path $localModulesPath -PathType Container) {
+        if(@(Get-ChildItem -Path $localModulesPath -Directory).Count -gt 0) {
+            $lines += ''
+            $lines += '# install local powershell modules (on PSModulePath, so they are auto-imported)'
+            $lines += 'COPY modules/ /usr/local/share/powershell/Modules/'
+        }
+        else {
+            Write-Warning "Skipping local modules: '$localModulesPath' does not contain any module folder."
+        }
+    }
+    else {
+        Write-Warning "Skipping local modules: '$localModulesPath' does not exist."
+    }
 }
 
 
