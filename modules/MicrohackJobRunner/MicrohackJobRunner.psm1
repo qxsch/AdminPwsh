@@ -12,7 +12,7 @@
 function New-MhhSecurePassword {
     <#
     .SYNOPSIS
-        Generate a cryptographically secure password.
+        Generate a secure password.
 
     .DESCRIPTION
         Generates a password containing lowercase, uppercase, and numeric characters plus an
