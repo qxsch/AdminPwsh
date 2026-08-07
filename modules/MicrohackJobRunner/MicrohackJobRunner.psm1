@@ -50,9 +50,9 @@ function New-MhhSecurePassword {
         throw 'SpecialCharacterCount must leave room for lowercase, uppercase, and numeric characters.'
     }
 
-    $lowercaseCharacters = 'abcdefghijkmnopqrstuvwxyz'
-    $uppercaseCharacters = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-    $numericCharacters = '23456789'
+    $lowercaseCharacters = 'abcdefghijklmnopqrstuvwxyz'
+    $uppercaseCharacters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    $numericCharacters = '123456789'
     $specialCharacters = '!@#%_-.:?'
     $alphaNumericCharacters = $lowercaseCharacters + $uppercaseCharacters + $numericCharacters
     $characters = [char[]]::new($Length)
