@@ -21,7 +21,11 @@
     # Explicit exports — anything not listed here is internal to the module.
     FunctionsToExport = @(
         'New-MhhSecurePassword',
+        'New-MhhStablePassword',
         'Get-MhhStableHash',
+        'Update-MhhToken',
+        'Invoke-MhhTofuCommand',
+        'Remove-MhhTofuWorkspace',
         'ConvertTo-MhhUtcDateTime',
         'Test-MhhDeploymentFailureRetryable',
         'Invoke-MhhDeploymentWithRegionFallback',

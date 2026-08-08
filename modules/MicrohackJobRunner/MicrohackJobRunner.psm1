@@ -9,6 +9,16 @@
 # the parent scope still need $using: or -ArgumentList to cross the boundary;
 # only the module itself is auto-imported.
 
+# ----------------------------------------------------------------
+# [DEV COMPILER] EXPORTED JUST FOR LOCAL DEVELOPMENT TO AVOID EXCEPTIONS.
+if ([string]::IsNullOrWhiteSpace($env:MHH_PASSWORD_SEED)) {
+    Write-Warning '[dev] MHH_PASSWORD_SEED is not set. Autogenerating a random seed for this process.'
+    $seedBytes = [byte[]]::new(32)
+    [System.Security.Cryptography.RandomNumberGenerator]::Fill($seedBytes)
+    $env:MHH_PASSWORD_SEED = [Convert]::ToBase64String($seedBytes)
+}
+# ----------------------------------------------------------------
+
 function New-MhhSecurePassword {
     <#
     .SYNOPSIS
@@ -87,6 +97,120 @@ function New-MhhSecurePassword {
 }
 
 
+function New-MhhStablePassword {
+    <#
+    .SYNOPSIS
+        Derive a deterministic alphanumeric password for a lab scope.
+
+    .DESCRIPTION
+        The same scope always yields the same password, so an idempotent redeploy or a
+        region-fallback retry that wipes and recreates the resource group keeps the
+        credential already shown to the participant valid. Use New-MhhSecurePassword
+        instead for anything that does not need to survive a redeploy.
+
+        Output is [A-Za-z0-9] only and always includes lowercase, uppercase and numeric
+        characters.
+
+    .PARAMETER Purpose
+        Distinguishes multiple passwords within one lab.
+
+    .PARAMETER Length
+        16 (default) to 128 characters.
+
+    .PARAMETER SubscriptionId
+        Scope. Defaults to $env:MHH_LAB_SUBSCRIPTION_ID.
+
+    .PARAMETER ResourceGroupName
+        Scope. Defaults to $env:MHH_LAB_RESOURCE_GROUP; empty for subscription-scoped labs.
+
+    .PARAMETER Secret
+        Override the seed. Tests and local development only.
+
+    .PARAMETER AsSecureString
+        Return a SecureString instead of a plain string.
+
+    .OUTPUTS
+        [string] or [securestring]
+
+    .EXAMPLE
+        $vmPassword = New-MhhStablePassword -Purpose 'vm-admin'
+
+    .EXAMPLE
+        New-MhhStablePassword -Purpose 'sql-admin' -Length 24 -AsSecureString
+    #>
+    [CmdletBinding()]
+    [OutputType([string], [securestring])]
+    param(
+        [Parameter(Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Purpose = 'default',
+
+        [ValidateRange(16, 128)]
+        [int]$Length = 16,
+
+        [AllowEmptyString()]
+        [string]$SubscriptionId,
+
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$ResourceGroupName,
+
+        [AllowEmptyString()]
+        [string]$Secret,
+
+        [switch]$AsSecureString
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Secret)) { $Secret = $env:MHH_PASSWORD_SEED }
+    if ([string]::IsNullOrWhiteSpace($Secret)) {
+        throw "New-MhhStablePassword: MHH_PASSWORD_SEED environment variable is not set. Without it the password would be derivable from the subscription id and resource group, which every participant already knows. It is injected from the 'microhack-password-seed' Kubernetes secret; pass -Secret for local development."
+    }
+
+    # [DEV COMPILER] EXPORTED JUST FOR LOCAL DEVELOPMENT TO AVOID EXCEPTIONS.
+    Write-Warning "Local Dev hashing active - This is not a production-safe password derivation."
+    $message = $Purpose.ToLowerInvariant()
+    if(-not [string]::IsNullOrWhiteSpace($SubscriptionId)) { $message += "$SubscriptionId" }
+    if(-not [string]::IsNullOrWhiteSpace($ResourceGroupName)) { $message += "$ResourceGroupName" }
+    $keyBytes = [System.Text.Encoding]::UTF8.GetBytes($Secret)
+
+    $alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    $chars = [char[]]::new($Length)
+    $filled = 0
+    $counter = 0
+    while ($filled -lt $Length) {
+        $hmac = [System.Security.Cryptography.HMACSHA256]::new($keyBytes)
+        try { $block = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$message`0$counter")) }
+        finally { $hmac.Dispose() }
+        foreach ($byte in $block) {
+            if ($filled -ge $Length) { break }
+            if ($byte -ge 248) { continue }
+            $chars[$filled] = $alphabet[$byte % 62]
+            $filled++
+        }
+        $counter++
+    }
+
+    $hmac = [System.Security.Cryptography.HMACSHA256]::new($keyBytes)
+    try { $fix = $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$message`0classes")) }
+    finally { $hmac.Dispose() }
+
+    $used = [System.Collections.Generic.HashSet[int]]::new()
+    $index = 0
+    foreach ($set in @('abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '0123456789')) {
+        $position = $fix[$index] % $Length
+        while (-not $used.Add($position)) { $position = ($position + 1) % $Length }
+        $chars[$position] = $set[$fix[$index + 3] % $set.Length]
+        $index++
+    }
+
+    $password = -join $chars
+    if ($AsSecureString) {
+        return ConvertTo-SecureString -String $password -AsPlainText -Force
+    }
+    return $password
+}
+
+
 function Get-MhhStableHash {
     <#
     .SYNOPSIS
@@ -144,6 +268,225 @@ function Get-MhhStableHash {
             $sha256.Dispose()
         }
         return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant().Substring(0, $Length)
+    }
+}
+
+function Update-MhhToken {
+    <#
+    .SYNOPSIS
+        Report that token refresh is unnecessary in local development.
+
+    .DESCRIPTION
+        This local-development implementation does not refresh credentials.
+        Interactive local authentication should already have a refresh token.
+
+    .PARAMETER Target
+        Clients whose credentials would be refreshed by the hosted runner.
+
+    .PARAMETER MinimumRemainingMinutes
+        Minimum desired credential lifetime. Accepted for contract compatibility.
+
+    .OUTPUTS
+        Hashtable with Mode, Rotated, TokenLifetimeSeconds, RemainingSeconds,
+        Refreshed and Skipped.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [ValidateSet('AzPowerShell', 'AzureCli', 'OpenTofu')]
+        [string[]]$Target = @('AzPowerShell', 'AzureCli', 'OpenTofu'),
+
+        [ValidateRange(0, 1440)]
+        [int]$MinimumRemainingMinutes = 0
+    )
+
+    Write-Verbose 'Thanks for invoking. You are running in local development so this is a no-op.'
+    return @{
+        Mode                 = 'LocalDevelopment'
+        Rotated              = $false
+        TokenLifetimeSeconds = $null
+        RemainingSeconds     = $null
+        Refreshed             = @()
+        Skipped               = @($Target)
+    }
+}
+
+function Invoke-MhhTofuCommand {
+    <#
+    .SYNOPSIS
+        Invoke OpenTofu directly.
+
+    .DESCRIPTION
+        This local-development implementation forwards every supplied argument
+        directly to the tofu executable without workspace or credential handling.
+
+    .PARAMETER ArgumentList
+        Arguments passed directly to tofu.
+
+    .PARAMETER SubscriptionId
+        Lab subscription identifier. Accepted for contract compatibility.
+
+    .PARAMETER ResourceGroupName
+        Optional lab resource group. Accepted for contract compatibility.
+
+    .PARAMETER ModulePath
+        Local module directory copied into /tmp/tofu before tofu runs. The
+        destination is wiped before every copy. Defaults to the current directory.
+
+    .PARAMETER Variable
+        Variables forwarded to tofu as -var name=value arguments.
+
+    .PARAMETER AuthMode
+        Authentication mode. Accepted for contract compatibility.
+
+    .PARAMETER TimeoutSeconds
+        Timeout requested by the caller. Accepted by this direct local wrapper.
+
+    .PARAMETER Clean
+        Accepted for contract compatibility; local files are not removed.
+
+    .PARAMETER IgnoreExitCode
+        Return a failed result instead of throwing when tofu exits non-zero.
+
+    .PARAMETER SkipCredentialRefresh
+        Accepted for contract compatibility; local credentials are never refreshed.
+
+    .OUTPUTS
+        Hashtable with Success, ExitCode, WorkingDirectory, Output,
+        DurationSeconds and TimedOut.
+
+    .EXAMPLE
+        Invoke-MhhTofuCommand -SubscriptionId $SubscriptionId -ModulePath $PSScriptRoot init -input=false
+    #>
+    [CmdletBinding(PositionalBinding = $false)]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromRemainingArguments)]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$ArgumentList,
+
+        [Parameter(Mandatory)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SubscriptionId,
+
+        [string]$ResourceGroupName = '',
+
+        [ValidateScript({ Test-Path -LiteralPath $_ -PathType Container })]
+        [string]$ModulePath,
+
+        [hashtable]$Variable = @{},
+
+        [ValidateSet('Auto', 'WorkloadIdentity', 'Msi', 'AzureCli')]
+        [string]$AuthMode = 'Auto',
+
+        [ValidateRange(0, 86400)]
+        [int]$TimeoutSeconds = 0,
+
+        [switch]$Clean,
+        [switch]$IgnoreExitCode,
+        [switch]$SkipCredentialRefresh
+    )
+    # [DEV COMPILER] EXPORTED JUST FOR LOCAL DEVELOPMENT.
+
+    $workingDirectory = (Get-Location).Path
+    if ($ModulePath) {
+        $sourceDirectory = (Resolve-Path -LiteralPath $ModulePath -ErrorAction Stop).Path
+        $workingDirectory = [System.IO.Path]::GetFullPath('/tmp/tofu')
+        if ($sourceDirectory -eq $workingDirectory) {
+            throw 'Invoke-MhhTofuCommand: ModulePath cannot be /tmp/tofu because that directory is wiped before use.'
+        }
+        if (Test-Path -LiteralPath $workingDirectory) {
+            Remove-Item -LiteralPath $workingDirectory -Recurse -Force -ErrorAction Stop
+        }
+        New-Item -ItemType Directory -Path $workingDirectory -Force -ErrorAction Stop | Out-Null
+        Get-ChildItem -LiteralPath $sourceDirectory -Force | Copy-Item -Destination $workingDirectory -Recurse -Force -ErrorAction Stop
+    }
+    $tofuArguments = [System.Collections.Generic.List[string]]::new()
+    foreach ($argument in $ArgumentList) { $tofuArguments.Add($argument) }
+    foreach ($name in @($Variable.Keys | Sort-Object)) {
+        $tofuArguments.Add('-var')
+        $tofuArguments.Add("$name=$($Variable[$name])")
+    }
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $outputLines = @()
+    Push-Location -LiteralPath $workingDirectory
+    try {
+        $outputLines = @(& tofu @tofuArguments 2>&1 | ForEach-Object { [string]$_ })
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+        $stopwatch.Stop()
+    }
+
+    $result = @{
+        Success          = ($exitCode -eq 0)
+        ExitCode         = $exitCode
+        WorkingDirectory = $workingDirectory
+        Output           = $outputLines -join [Environment]::NewLine
+        DurationSeconds  = [int][Math]::Ceiling($stopwatch.Elapsed.TotalSeconds)
+        TimedOut         = $false
+    }
+    if (-not $result.Success -and -not $IgnoreExitCode) {
+        throw "OpenTofu exited with code $exitCode`: $($result.Output)"
+    }
+    return $result
+}
+
+function Remove-MhhTofuWorkspace {
+    <#
+    .SYNOPSIS
+        Remove the local OpenTofu workspace.
+
+    .DESCRIPTION
+        Removes /tmp/tofu when it exists. The local Azure CLI context is not
+        modified, even when IncludeAzCliContext is supplied.
+
+    .PARAMETER SubscriptionId
+        Lab subscription identifier.
+
+    .PARAMETER ResourceGroupName
+        Optional lab resource group name.
+
+    .PARAMETER IncludeAzCliContext
+        Accepted for contract compatibility; no local Azure CLI files are removed.
+
+    .OUTPUTS
+        Hashtable with WorkspacePath, Removed, AzCliConfigPath, AzCliRemoved and Errors.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [ValidateNotNullOrEmpty()]
+        [string]$SubscriptionId,
+
+        [Parameter(Position = 1)]
+        [string]$ResourceGroupName = '',
+
+        [switch]$IncludeAzCliContext
+    )
+    # [DEV COMPILER] EXPORTED JUST FOR LOCAL DEVELOPMENT.
+
+    $workspacePath = [System.IO.Path]::GetFullPath('/tmp/tofu')
+    $removed = $false
+    $errors = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $workspacePath) {
+        try {
+            Remove-Item -LiteralPath $workspacePath -Recurse -Force -ErrorAction Stop
+            $removed = $true
+        }
+        catch {
+            $errors.Add($_.Exception.Message)
+        }
+    }
+    return @{
+        WorkspacePath   = $workspacePath
+        Removed         = $removed
+        AzCliConfigPath = $null
+        AzCliRemoved    = $false
+        Errors          = @($errors)
     }
 }
 
@@ -1852,7 +2195,11 @@ function Remove-MhhResourceGroup {
 #endregion
 
 Export-ModuleMember -Function 'New-MhhSecurePassword'
+Export-ModuleMember -Function 'New-MhhStablePassword'
 Export-ModuleMember -Function 'Get-MhhStableHash'
+Export-ModuleMember -Function 'Update-MhhToken'
+Export-ModuleMember -Function 'Invoke-MhhTofuCommand'
+Export-ModuleMember -Function 'Remove-MhhTofuWorkspace'
 Export-ModuleMember -Function 'ConvertTo-MhhUtcDateTime'
 Export-ModuleMember -Function 'Test-MhhDeploymentFailureRetryable'
 Export-ModuleMember -Function 'Invoke-MhhDeploymentWithRegionFallback'
