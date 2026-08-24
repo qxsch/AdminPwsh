@@ -19,6 +19,409 @@ if ([string]::IsNullOrWhiteSpace($env:MHH_PASSWORD_SEED)) {
 }
 # ----------------------------------------------------------------
 
+$script:MhhLockRoot = '/tmp/mhh-locks'
+$script:MhhHeldLocks = @{}
+
+function Get-MhhLockOwner {
+    # Best-effort holder description for logs. Internal.
+    # The lock file itself is unreadable while held (FileShare.None denies even readers),
+    # so the holder publishes its identity to a sidecar instead.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$OwnerPath)
+
+    try {
+        if ([System.IO.File]::Exists($OwnerPath)) {
+            $text = [System.IO.File]::ReadAllText($OwnerPath).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($text)) { return $text }
+        }
+    }
+    catch { }
+    return 'unknown'
+}
+
+function Invoke-MhhSynchronized {
+    <#
+    .SYNOPSIS
+        Run a script block under a container-wide exclusive lock, so concurrent
+        Start-Job siblings execute it one at a time.
+
+    .DESCRIPTION
+        Content deploy-lab.ps1 scripts run in parallel child processes that share a
+        subscription, so writes to shared state (a shared VNet, resource provider
+        registration, anything ARM serializes on a parent resource) race. Wrapping
+        those writes in this cmdlet makes them mutually exclusive across every job in
+        the container.
+
+        Locking is by -Name only. There is no subscription or resource-group scoping:
+        a given name is one lock for the whole container, so jobs targeting different
+        subscriptions still serialize against each other under the same name. Give
+        independent critical sections distinct names.
+
+        The script block runs in the caller's scope, so closures work and $using: is
+        not needed. Its output, and any exception it throws, pass through unchanged.
+        Nested calls under the same name in the same process are counted rather than
+        re-acquired, because the OS denies a second exclusive open even to the process
+        that already holds it.
+
+    .PARAMETER ScriptBlock
+        The critical section. Keep it as short as possible: every other job that wants
+        this lock is blocked for its whole duration.
+
+    .PARAMETER Name
+        Lock name, matched case-insensitively. 1-64 characters from [A-Za-z0-9._-].
+        Default: 'Default'.
+
+    .PARAMETER TimeoutSeconds
+        How long to wait for the lock before throwing. Range: 1-86400. Default: 900.
+
+    .PARAMETER MaxSleepDelayMilliseconds
+        Maximum random jitter delay applied AFTER the script block has run and the lock
+        has been released, and only for a call that actually had to queue.
+        Range: 250-1000000. Default: 1000.
+
+    .OUTPUTS
+        Whatever the script block emits.
+
+    .EXAMPLE
+        Invoke-MhhSynchronized {
+            $vnet = Get-AzVirtualNetwork -Name $vnetName -ResourceGroupName $sharedRg
+            Add-AzVirtualNetworkSubnetConfig -VirtualNetwork $vnet -Name $subnet -AddressPrefix $cidr | Set-AzVirtualNetwork
+        } 'shared-vnet'
+
+        Serializes subnet adds against the shared VNet across all lab jobs.
+
+    .EXAMPLE
+        Invoke-MhhSynchronized -Name 'shared-vnet' { Set-AzVirtualNetwork -VirtualNetwork $vnet }
+
+        Same lock, with the name passed by parameter and the block positionally.
+
+    .EXAMPLE
+        Invoke-MhhSynchronized { Register-AzResourceProvider -ProviderNamespace Microsoft.Compute }
+
+        Uses the 'default' lock, which every unnamed call in the container shares.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [scriptblock]$ScriptBlock,
+
+        [Parameter(Position = 1)]
+        [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')]
+        [string]$Name = 'Default',
+
+        [ValidateRange(1, 86400)]
+        [int]$TimeoutSeconds = 900,
+
+        [ValidateRange(250, 1000000)]
+        [int]$MaxSleepDelayMilliseconds = 1000
+    )
+
+    # The name becomes a path component, so '.' and '..' have to go even though the
+    # ValidatePattern charset admits them.
+    $key = $Name.Trim().ToLowerInvariant()
+    if ($key -eq '.' -or $key -eq '..') {
+        throw "Invoke-MhhSynchronized: '$Name' is not a usable lock name."
+    }
+
+    [void][System.IO.Directory]::CreateDirectory($script:MhhLockRoot)
+    $lockPath = Join-Path $script:MhhLockRoot "$key.lock"
+    $ownerPath = Join-Path $script:MhhLockRoot "$key.owner"
+
+    if ($script:MhhHeldLocks.ContainsKey($lockPath)) {
+        $script:MhhHeldLocks[$lockPath].Depth++
+        try { & $ScriptBlock }
+        finally { $script:MhhHeldLocks[$lockPath].Depth-- }
+        return
+    }
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextNoticeSeconds = 30
+    $queued = $false
+    $stream = $null
+
+    while ($null -eq $stream) {
+        try {
+            $stream = [System.IO.File]::Open(
+                $lockPath,
+                [System.IO.FileMode]::OpenOrCreate,
+                [System.IO.FileAccess]::ReadWrite,
+                [System.IO.FileShare]::None)
+        }
+        catch [System.IO.IOException] {
+            $queued = $true
+            if ($stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                throw "Invoke-MhhSynchronized: timed out after ${TimeoutSeconds}s waiting for lock '$key' (held by $(Get-MhhLockOwner -OwnerPath $ownerPath))."
+            }
+            # Surface contention in the pod log; a silently blocked job looks hung.
+            if ($stopwatch.Elapsed.TotalSeconds -ge $nextNoticeSeconds) {
+                Write-Host "[lock] still waiting for '$key' after $([int]$stopwatch.Elapsed.TotalSeconds)s (held by $(Get-MhhLockOwner -OwnerPath $ownerPath))"
+                $nextNoticeSeconds += 30
+            }
+            Start-Sleep -Milliseconds (Get-Random -Minimum 150 -Maximum 400)
+        }
+    }
+
+    $script:MhhHeldLocks[$lockPath] = @{ Stream = $stream; Depth = 1 }
+    try {
+        try { [System.IO.File]::WriteAllText($ownerPath, "pid=$PID acquired=$([datetime]::UtcNow.ToString('o'))") } catch { }
+        & $ScriptBlock
+    }
+    finally {
+        $script:MhhHeldLocks.Remove($lockPath)
+        $stream.Dispose()
+    }
+
+    # Outside the lock on purpose: everyone still queued behind us would pay for this.
+    if ($queued) {
+        $jitter = Get-Random -Minimum 100 -Maximum $MaxSleepDelayMilliseconds
+        Start-Sleep -Milliseconds $jitter
+    }
+}
+
+function Set-MhhManagedIdentityRoleMember {
+    <#
+    .SYNOPSIS
+        Grant Entra ID directory roles to the managed identities of Azure resources.
+
+    .DESCRIPTION
+        Resolves the system-assigned managed identities of supported Azure resources
+        and adds them to supported Entra ID directory roles. All resource IDs collected
+        from the parameter and pipeline are processed in one container-wide synchronized
+        operation.
+
+        Only whitelisted providers are acted on. Unsupported or invalid resources are
+        returned with a Skipped status. The caller must already be connected to Microsoft
+        Graph with permissions to read service principals and manage directory roles.
+
+    .PARAMETER ResourceId
+        Azure resource IDs whose system-assigned managed identity should receive the
+        roles. Accepts pipeline input.
+
+    .PARAMETER Role
+        Directory roles to grant. Only Directory Readers is currently supported.
+
+    .PARAMETER TimeoutSeconds
+        How long to wait for the container-wide lock. Range: 60-3600. Default: 900.
+
+    .OUTPUTS
+        Result records containing resourceId, principalId, displayName, role, and status.
+
+    .EXAMPLE
+        Set-MhhManagedIdentityRoleMember $sqlMi.Id
+
+        Grants Directory Readers to one SQL Managed Instance identity.
+
+    .EXAMPLE
+        Get-AzSqlInstance -ResourceGroupName $rg | Set-MhhManagedIdentityRoleMember
+
+        Collects every instance and grants them all in one synchronized operation.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory, Position = 0, ValueFromPipeline, ValueFromPipelineByPropertyName)]
+        [Alias('Id', 'ResourceIds')]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$ResourceId,
+
+        [Parameter(Position = 1)]
+        [ValidateNotNullOrEmpty()]
+        [string[]]$Role = @('Directory Readers'),
+
+        [ValidateRange(60, 3600)]
+        [int]$TimeoutSeconds = 900
+    )
+
+    begin {
+        $collected = [System.Collections.Generic.List[string]]::new()
+    }
+
+    process {
+        foreach ($currentResourceId in $ResourceId) {
+            if (-not [string]::IsNullOrWhiteSpace($currentResourceId)) {
+                $collected.Add($currentResourceId.Trim())
+            }
+        }
+    }
+
+    end {
+        $resourceIds = @($collected | Select-Object -Unique)
+        if ($resourceIds.Count -eq 0) {
+            throw 'Set-MhhManagedIdentityRoleMember: no resource IDs supplied.'
+        }
+
+        if (-not (Get-Command -Name Get-MgContext -ErrorAction SilentlyContinue)) {
+            throw 'Set-MhhManagedIdentityRoleMember: Microsoft Graph PowerShell is not installed or available.'
+        }
+
+        $graphContext = Get-MgContext
+        if ($null -eq $graphContext -or [string]::IsNullOrWhiteSpace($graphContext.TenantId)) {
+            throw 'Set-MhhManagedIdentityRoleMember: not connected to Microsoft Graph. Run Connect-MgGraph first.'
+        }
+
+        $requiredCommands = @(
+            'Get-MgServicePrincipal',
+            'Get-MgDirectoryRole',
+            'New-MgDirectoryRole',
+            'Get-MgDirectoryRoleMember',
+            'New-MgDirectoryRoleMemberByRef'
+        )
+        $missingCommands = @($requiredCommands | Where-Object { -not (Get-Command -Name $_ -ErrorAction SilentlyContinue) })
+        if ($missingCommands.Count -gt 0) {
+            throw "Set-MhhManagedIdentityRoleMember: required Microsoft Graph commands are unavailable: $($missingCommands -join ', ')."
+        }
+
+        $supportedRoles = @{
+            'directory readers' = @{ DisplayName = 'Directory Readers'; RoleTemplateId = '88d8e3e3-8f55-4a1e-953a-9b9898b8876b' }
+            'directory reader'  = @{ DisplayName = 'Directory Readers'; RoleTemplateId = '88d8e3e3-8f55-4a1e-953a-9b9898b8876b' }
+        }
+        $requestedRoles = @{}
+        foreach ($requestedRole in @($Role | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+            $roleKey = $requestedRole.ToLowerInvariant()
+            if (-not $supportedRoles.ContainsKey($roleKey)) {
+                throw "Set-MhhManagedIdentityRoleMember: unsupported role '$requestedRole'. Only Directory Readers is supported."
+            }
+            $resolvedRole = $supportedRoles[$roleKey]
+            $requestedRoles[$resolvedRole.RoleTemplateId] = $resolvedRole
+        }
+        if ($requestedRoles.Count -eq 0) {
+            throw 'Set-MhhManagedIdentityRoleMember: no roles supplied.'
+        }
+
+        $operation = {
+            $whitelistedProviders = @('Microsoft.Sql/managedInstances')
+            $resourceIdPattern = '^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/(?<providerPath>.+)$'
+            $targets = [System.Collections.Generic.List[object]]::new()
+            $results = [System.Collections.Generic.List[object]]::new()
+
+            foreach ($currentResourceId in @($resourceIds | ForEach-Object { $_.Trim().TrimEnd('/') } | Select-Object -Unique)) {
+                if ($currentResourceId -notmatch $resourceIdPattern) {
+                    $results.Add([pscustomobject]@{
+                            resourceId = $currentResourceId; principalId = $null; displayName = $null
+                            role = $null; status = 'Skipped'
+                        })
+                    Write-Warning "Ignoring '$currentResourceId': not a subscription-scoped Azure resource ID."
+                    continue
+                }
+
+                $providerPath = $Matches['providerPath']
+                $provider = $whitelistedProviders |
+                    Where-Object { $providerPath.StartsWith("$_/", [System.StringComparison]::OrdinalIgnoreCase) } |
+                    Select-Object -First 1
+                if (-not $provider) {
+                    $results.Add([pscustomobject]@{
+                            resourceId = $currentResourceId; principalId = $null; displayName = $null
+                            role = $null; status = 'Skipped'
+                        })
+                    Write-Warning "Ignoring '$currentResourceId': provider is not whitelisted. Allowed: $($whitelistedProviders -join ', ')."
+                    continue
+                }
+
+                # The charset check also guards the OData $filter below against injection.
+                $resourceName = $providerPath.Substring($provider.Length + 1)
+                if ($resourceName -match '/' -or $resourceName -notmatch '^[0-9a-zA-Z_.-]+$') {
+                    $results.Add([pscustomobject]@{
+                            resourceId = $currentResourceId; principalId = $null; displayName = $resourceName
+                            role = $null; status = 'Skipped'
+                        })
+                    Write-Warning "Ignoring '$currentResourceId': resource name is not supported."
+                    continue
+                }
+
+                $targets.Add([pscustomobject]@{
+                        ResourceId  = $currentResourceId
+                        Provider    = $provider
+                        Name        = $resourceName
+                        PrincipalId = $null
+                    })
+            }
+
+            foreach ($target in $targets) {
+                Write-Host "Resolving managed identity for '$($target.ResourceId)'..."
+                try {
+                    $candidates = @(Get-MgServicePrincipal `
+                            -Filter "servicePrincipalType eq 'ManagedIdentity' and displayName eq '$($target.Name)'" `
+                            -Property Id, DisplayName, AlternativeNames -All -ErrorAction Stop)
+                    $matched = @($candidates | Where-Object {
+                            @($_.AlternativeNames | Where-Object { $_.TrimEnd('/') -ieq $target.ResourceId }).Count -gt 0
+                        })
+                }
+                catch {
+                    Write-Warning "Failed to query Entra ID for '$($target.ResourceId)': $($_.Exception.Message)"
+                    foreach ($resolvedRole in $requestedRoles.Values) {
+                        $results.Add([pscustomobject]@{
+                                resourceId = $target.ResourceId; principalId = $null; displayName = $target.Name
+                                role = $resolvedRole.DisplayName; status = 'Failed'
+                            })
+                    }
+                    continue
+                }
+
+                if ($matched.Count -ne 1) {
+                    Write-Warning "Expected one managed identity for '$($target.ResourceId)', found $($matched.Count)."
+                    foreach ($resolvedRole in $requestedRoles.Values) {
+                        $results.Add([pscustomobject]@{
+                                resourceId = $target.ResourceId; principalId = $null; displayName = $target.Name
+                                role = $resolvedRole.DisplayName; status = 'Failed'
+                            })
+                    }
+                    continue
+                }
+
+                $target.PrincipalId = $matched[0].Id
+            }
+
+            $resolvedTargets = @($targets | Where-Object { $_.PrincipalId })
+            foreach ($resolvedRole in $requestedRoles.Values) {
+                $directoryRole = Get-MgDirectoryRole -Filter "roleTemplateId eq '$($resolvedRole.RoleTemplateId)'" -ErrorAction Stop
+                if (-not $directoryRole) {
+                    $directoryRole = New-MgDirectoryRole -RoleTemplateId $resolvedRole.RoleTemplateId -ErrorAction Stop
+                }
+
+                $existingMemberIds = [System.Collections.Generic.HashSet[string]]::new(
+                    [string[]]@(Get-MgDirectoryRoleMember -DirectoryRoleId $directoryRole.Id -All -ErrorAction Stop |
+                        Select-Object -ExpandProperty Id),
+                    [System.StringComparer]::OrdinalIgnoreCase)
+
+                foreach ($target in $resolvedTargets) {
+                    $status = 'Failed'
+                    if ($existingMemberIds.Contains($target.PrincipalId)) {
+                        $status = 'AlreadyAssigned'
+                    }
+                    else {
+                        try {
+                            New-MgDirectoryRoleMemberByRef -DirectoryRoleId $directoryRole.Id `
+                                -OdataId "https://graph.microsoft.com/v1.0/directoryObjects/$($target.PrincipalId)" `
+                                -ErrorAction Stop | Out-Null
+                            $status = 'Assigned'
+                            [void]$existingMemberIds.Add($target.PrincipalId)
+                        }
+                        catch {
+                            if ($_.Exception.Message -match 'object references already exist') {
+                                $status = 'AlreadyAssigned'
+                            }
+                            else {
+                                Write-Warning "Failed to grant '$($resolvedRole.DisplayName)' to '$($target.Name)': $($_.Exception.Message)"
+                            }
+                        }
+                    }
+
+                    $results.Add([pscustomobject]@{
+                            resourceId = $target.ResourceId; principalId = $target.PrincipalId
+                            displayName = $target.Name; role = $resolvedRole.DisplayName; status = $status
+                        })
+                }
+            }
+
+            return @($results)
+        }
+
+        Invoke-MhhSynchronized -Name 'managed-identity-directory-roles' `
+            -TimeoutSeconds $TimeoutSeconds -ScriptBlock $operation
+    }
+}
+
 function New-MhhSecurePassword {
     <#
     .SYNOPSIS
@@ -2195,6 +2598,8 @@ function Remove-MhhResourceGroup {
 #endregion
 
 Export-ModuleMember -Function 'New-MhhSecurePassword'
+Export-ModuleMember -Function 'Invoke-MhhSynchronized'
+Export-ModuleMember -Function 'Set-MhhManagedIdentityRoleMember'
 Export-ModuleMember -Function 'New-MhhStablePassword'
 Export-ModuleMember -Function 'Get-MhhStableHash'
 Export-ModuleMember -Function 'Update-MhhToken'

@@ -7,7 +7,7 @@
     # spawned via Start-Job inside those scripts (PSModulePath is inherited).
 
     RootModule        = 'MicrohackJobRunner.psm1'
-    ModuleVersion     = '1.7.0'
+    ModuleVersion     = '1.8.0'
     GUID              = 'b9b5f8c4-7a3e-4d4f-8e36-2c0a5d1c4e10'
 
     Author            = 'microhack-hub'
@@ -21,6 +21,8 @@
     # Explicit exports — anything not listed here is internal to the module.
     FunctionsToExport = @(
         'New-MhhSecurePassword',
+        'Invoke-MhhSynchronized',
+        'Set-MhhManagedIdentityRoleMember',
         'New-MhhStablePassword',
         'Get-MhhStableHash',
         'Update-MhhToken',
