@@ -190,9 +190,9 @@ function Set-MhhManagedIdentityRoleMember {
         from the parameter and pipeline are processed in one container-wide synchronized
         operation.
 
-        Only whitelisted providers are acted on. Unsupported or invalid resources are
-        returned with a Skipped status. The caller must already be connected to Microsoft
-        Graph with permissions to read service principals and manage directory roles.
+        Any resource provider is accepted; invalid resource IDs are returned with a
+        Skipped status. The caller must already be connected to Microsoft Graph with
+        permissions to read service principals and manage directory roles.
 
     .PARAMETER ResourceId
         Azure resource IDs whose system-assigned managed identity should receive the
@@ -289,9 +289,10 @@ function Set-MhhManagedIdentityRoleMember {
             throw 'Set-MhhManagedIdentityRoleMember: no roles supplied.'
         }
 
+        # [DEV COMPILER] Local operation that simulates the hosted runner's gated role assignment.
         $operation = {
-            $whitelistedProviders = @('Microsoft.Sql/managedInstances')
-            $resourceIdPattern = '^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/(?<providerPath>.+)$'
+            # [DEV COMPILER] No provider whitelist in local development: every provider is accepted.
+            $resourceIdPattern = '^/subscriptions/(?<sub>[^/]+)/resourceGroups/(?<rg>[^/]+)/providers/(?<namespace>[^/]+)/(?<type>[^/]+)/(?<name>.+)$'
             $targets = [System.Collections.Generic.List[object]]::new()
             $results = [System.Collections.Generic.List[object]]::new()
 
@@ -305,21 +306,10 @@ function Set-MhhManagedIdentityRoleMember {
                     continue
                 }
 
-                $providerPath = $Matches['providerPath']
-                $provider = $whitelistedProviders |
-                    Where-Object { $providerPath.StartsWith("$_/", [System.StringComparison]::OrdinalIgnoreCase) } |
-                    Select-Object -First 1
-                if (-not $provider) {
-                    $results.Add([pscustomobject]@{
-                            resourceId = $currentResourceId; principalId = $null; displayName = $null
-                            role = $null; status = 'Skipped'
-                        })
-                    Write-Warning "Ignoring '$currentResourceId': provider is not whitelisted. Allowed: $($whitelistedProviders -join ', ')."
-                    continue
-                }
+                $provider = "$($Matches['namespace'])/$($Matches['type'])"
+                $resourceName = $Matches['name']
 
                 # The charset check also guards the OData $filter below against injection.
-                $resourceName = $providerPath.Substring($provider.Length + 1)
                 if ($resourceName -match '/' -or $resourceName -notmatch '^[0-9a-zA-Z_.-]+$') {
                     $results.Add([pscustomobject]@{
                             resourceId = $currentResourceId; principalId = $null; displayName = $resourceName
