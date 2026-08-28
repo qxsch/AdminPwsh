@@ -13,6 +13,8 @@ Use the following command to start an admin powershell:
 docker run -it -v '.\:/app' --rm  "ghcr.io/qxsch/adminpwsh:latest"
 ```
 
+The `latest` tag is a multi-platform image for `linux/amd64` and `linux/arm64`. Docker reads the image manifest and automatically pulls the variant matching the host architecture. To override that selection, pass `--platform linux/amd64` or `--platform linux/arm64` to `docker pull` or `docker run`.
+
 ## Features
 
 * Latest Powershell version

@@ -1,5 +1,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:9.0
 
+ARG TARGETARCH
+
 WORKDIR /app
 
 # install powershell modules
@@ -11,7 +13,12 @@ RUN pwsh -Command '& { Install-Module Az -AllowClobber -Force -SkipPublisherChec
     pwsh -Command '& { Install-Module PnP.PowerShell -AllowClobber -Force -SkipPublisherCheck -Confirm:$false }'
 
 # install bicep
-RUN curl -Lo /usr/bin/bicep https://github.com/Azure/bicep/releases/latest/download/bicep-linux-x64 && \
+RUN case "$TARGETARCH" in \
+        amd64) bicep_arch="x64" ;; \
+        arm64) bicep_arch="arm64" ;; \
+        *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac && \
+    curl -Lo /usr/bin/bicep "https://github.com/Azure/bicep/releases/latest/download/bicep-linux-${bicep_arch}" && \
     chmod 755 /usr/bin/bicep
 
 # install Azure CLI

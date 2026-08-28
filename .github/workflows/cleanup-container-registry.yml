@@ -9,16 +9,28 @@ permissions:
   contents: read
   packages: write
 
+env:
+  REGISTRY: ghcr.io
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Prune old container versions
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Keep the three latest tags and prune unreachable versions
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OWNER: ${{ github.repository_owner }}
           REPOSITORY: ${{ github.repository }}
-          RETENTION_DAYS: 14
         run: |
           set -euo pipefail
 
@@ -39,46 +51,118 @@ jobs:
           fi
 
           versions_endpoint="${base_path}/packages/container/${package_name}/versions"
-          cutoff_epoch="$(date -u -d "${RETENTION_DAYS} days ago" +%s)"
-          cutoff_readable="$(date -u -d "@${cutoff_epoch}" '+%Y-%m-%dT%H:%M:%SZ')"
+          image="ghcr.io/$(echo "${REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          versions_file="$(mktemp)"
+          trap 'rm -f "${versions_file}"' EXIT
 
-          echo "Removing container versions for ${package_name} updated before ${cutoff_readable}."
+          gh api "${versions_endpoint}" --paginate --jq '.[]' > "${versions_file}"
 
-          version_rows="$(gh api "${versions_endpoint}" --paginate --jq '.[] | [.id, .updated_at] | @tsv')"
-
-          if [ -z "${version_rows}" ]; then
+          if [ ! -s "${versions_file}" ]; then
             echo "No versions found; nothing to clean."
             exit 0
           fi
 
+          mapfile -t retained_tags < <(
+            jq -r -s '
+              sort_by(.updated_at) | reverse | .[] |
+              .metadata.container.tags[]? |
+              select(test("^sha256-[0-9a-f]{64}\\.(sig|att|sbom)$") | not)
+            ' "${versions_file}" | awk '!seen[$0]++' | head -n 3
+          )
+
+          if [ "${#retained_tags[@]}" -eq 0 ]; then
+            echo "No regular image tags found; refusing to delete unclassified versions."
+            exit 0
+          fi
+
+          declare -A retained_digests=()
+          pending_digests=()
+
+          add_digest() {
+            local digest="$1"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Invalid manifest digest '${digest}'; refusing to delete anything."
+              exit 1
+            fi
+            if [ -z "${retained_digests[${digest}]+x}" ]; then
+              retained_digests["${digest}"]=1
+              pending_digests+=("${digest}")
+            fi
+          }
+
+          for tag in "${retained_tags[@]}"; do
+            digest="$(docker buildx imagetools inspect "${image}:${tag}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            add_digest "${digest}"
+          done
+
+          while [ "${#pending_digests[@]}" -gt 0 ]; do
+            digest="${pending_digests[0]}"
+            pending_digests=("${pending_digests[@]:1}")
+
+            manifest="$(docker buildx imagetools inspect --raw "${image}@${digest}")"
+            while IFS= read -r child_digest; do
+              [ -z "${child_digest}" ] && continue
+              add_digest "${child_digest}"
+            done < <(jq -r '.manifests[]?.digest' <<< "${manifest}")
+          done
+
+          image_digests=("${!retained_digests[@]}")
+          for digest in "${image_digests[@]}"; do
+            signature_tag="sha256-${digest#sha256:}.sig"
+            while IFS= read -r signature_digest; do
+              [ -z "${signature_digest}" ] && continue
+              add_digest "${signature_digest}"
+            done < <(
+              jq -r -s --arg tag "${signature_tag}" '
+                .[] | select(.metadata.container.tags | index($tag)) | .name
+              ' "${versions_file}"
+            )
+          done
+
+          while [ "${#pending_digests[@]}" -gt 0 ]; do
+            digest="${pending_digests[0]}"
+            pending_digests=("${pending_digests[@]:1}")
+
+            manifest="$(docker buildx imagetools inspect --raw "${image}@${digest}")"
+            while IFS= read -r child_digest; do
+              [ -z "${child_digest}" ] && continue
+              add_digest "${child_digest}"
+            done < <(jq -r '.manifests[]?.digest' <<< "${manifest}")
+          done
+
           deleted=0
           preserved=0
 
-          while IFS=$'\t' read -r version_id updated_at; do
+          while IFS=$'\t' read -r version_id digest tags; do
             [ -z "${version_id}" ] && continue
 
-            updated_epoch="$(date -u -d "${updated_at}" +%s)"
-            if [ "${updated_epoch}" -ge "${cutoff_epoch}" ]; then
+            if [ -n "${retained_digests[${digest}]+x}" ]; then
+              echo "Keeping ${digest} (${tags:-untagged})."
               preserved=$((preserved + 1))
               continue
             fi
 
-            echo "Deleting version ${version_id} (updated ${updated_at})."
+            echo "Deleting ${digest} (${tags:-untagged})."
             gh api -X DELETE "${versions_endpoint}/${version_id}" >/dev/null
             deleted=$((deleted + 1))
-          done <<< "${version_rows}"
+          done < <(
+            jq -r -s '.[] | [.id, .name, (.metadata.container.tags | join(","))] | @tsv' "${versions_file}"
+          )
 
-          echo "Deleted ${deleted} version(s); kept ${preserved} newer version(s)."
+          retained_tags_text="$(printf '%s, ' "${retained_tags[@]}")"
+          retained_tags_text="${retained_tags_text%, }"
+
+          echo "Deleted ${deleted} unreachable version(s); kept ${preserved} referenced version(s)."
 
           cat <<EOF >>"${GITHUB_STEP_SUMMARY}"
           ### Container Cleanup Summary
           - Repository: ${repository_name}
-          - Cutoff (UTC): ${cutoff_readable}
+          - Retained tags: ${retained_tags_text}
 
           | Result | Count |
           | --- | --- |
-          | Deleted versions | ${deleted} |
-          | Preserved versions | ${preserved} |
+          | Deleted unreachable versions | ${deleted} |
+          | Preserved referenced versions | ${preserved} |
 
-          > Deleted ${deleted} version(s); kept ${preserved} newer version(s).
+          > Manifests, platform images, attestations, and cosign signatures reachable from the retained tags are preserved.
           EOF
