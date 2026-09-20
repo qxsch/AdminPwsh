@@ -2587,11 +2587,144 @@ function Remove-MhhResourceGroup {
 
 #endregion
 
+
+function Get-MhhGroupName {
+    <#
+    .SYNOPSIS
+        Derive stable management-group names for a microhack event.
+
+    .DESCRIPTION
+        Returns a GroupName containing the full SHA-256 digest of the event ID encoded
+        as lowercase Base36, and a sanitized DisplayName. When EventId is omitted or empty, the
+        value is read from MHH_EVENTID. The function throws if neither source provides
+        a non-empty value.
+
+    .PARAMETER EventId
+        Unique identifier for the microhack event. Defaults to MHH_EVENTID when empty.
+
+    .OUTPUTS
+        PSCustomObject with GroupName and DisplayName properties.
+
+    .EXAMPLE
+        Get-MhhGroupName -EventId 'BCDR 2026'
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param(
+        [Parameter(Position = 0)]
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string]$EventId
+    )
+
+    if ([string]::IsNullOrWhiteSpace($EventId)) {
+        $EventId = $env:MHH_EVENTID
+    }
+    if ([string]::IsNullOrWhiteSpace($EventId)) {
+        throw 'Get-MhhGroupName: EventId is required and MHH_EVENTID is not set.'
+    }
+    $EventId = $EventId.Trim()
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($EventId))
+    }
+    finally {
+        $sha256.Dispose()
+    }
+
+    $alphabet = '0123456789abcdefghijklmnopqrstuvwxyz'
+    $number = [System.Numerics.BigInteger]::new($hash, $true, $true)
+    $encoded = [System.Text.StringBuilder]::new()
+    if ($number.IsZero) {
+        [void]$encoded.Append('0')
+    }
+    while ($number -gt 0) {
+        $remainder = [System.Numerics.BigInteger]::Zero
+        $number = [System.Numerics.BigInteger]::DivRem($number, 36, [ref]$remainder)
+        [void]$encoded.Insert(0, $alphabet[[int]$remainder])
+    }
+
+    $sanitizedEventId = ([regex]::Replace($EventId, '[^A-Za-z0-9 _-]', '')).Trim()
+    $displayName = "MHH $sanitizedEventId".Trim()
+    if ($displayName.Length -gt 180) {
+        $displayName = $displayName.Substring(0, 180).TrimEnd()
+    }
+
+    return [PSCustomObject]@{
+        GroupName   = "gmhh-$encoded"
+        DisplayName = $displayName
+    }
+}
+
+# GroupName -> resolved group. Module scope, so it survives across calls in one process.
+$script:MhhLabGroupCache = @{}
+
+function Get-MhhDefaultLabGroup {
+    <#
+    .SYNOPSIS
+        Resolve this event's Entra security group, cached for the life of the process.
+
+    .DESCRIPTION
+        Takes no arguments: the event comes from Get-MhhGroupName, which reads
+        MHH_EVENTID. The group itself is provisioned by create-users.ps1 on the
+        global-admin runner, so this is a read-only lookup and throws when the group is
+        absent rather than creating it.
+
+        The lookup is by mailNickname, not display name: mailNickname carries the full
+        hash of the event id, while the display name is sanitized and truncated and can
+        therefore repeat across distinct events.
+
+        Results are cached per derived GroupName, so repeated calls in one process (and
+        in a content deploy-lab.ps1 invoked via '&' inside it) cost one Graph call total.
+        A negative result is never cached — a group created after the first miss is
+        picked up by the next call.
+
+        Requires the Graph application permission Group.Read.All.
+
+    .OUTPUTS
+        PSCustomObject with ObjectId, GroupName and DisplayName.
+
+    .EXAMPLE
+        $group = Get-MhhDefaultLabGroup
+        Write-Host "ObjectId: $($group.ObjectId)"
+        Write-Host "GroupName: $($group.GroupName)"
+        Write-Host "DisplayName: $($group.DisplayName)"
+    #>
+    [CmdletBinding()]
+    [OutputType([PSCustomObject])]
+    param()
+
+    $names = Get-MhhGroupName
+
+    if ($script:MhhLabGroupCache.ContainsKey($names.GroupName)) {
+        return $script:MhhLabGroupCache[$names.GroupName]
+    }
+
+    $escaped = $names.GroupName.Replace("'", "''")
+    # -ErrorAction Stop so a 403 surfaces as itself instead of "the group does not exist".
+    $group = @(Get-AzADGroup -Filter "mailNickname eq '$escaped'" -ErrorAction Stop) | Select-Object -First 1
+    if (-not $group) {
+        throw "Get-MhhDefaultLabGroup: no Entra group with mailNickname '$($names.GroupName)' exists. It is created by create-users.ps1 when the event's users are provisioned."
+    }
+
+    $record = [PSCustomObject]@{
+        ObjectId    = [string]$group.Id
+        GroupName   = $names.GroupName
+        DisplayName = if ($group.DisplayName) { [string]$group.DisplayName } else { $names.DisplayName }
+    }
+    $script:MhhLabGroupCache[$names.GroupName] = $record
+    return $record
+}
+
+
 Export-ModuleMember -Function 'New-MhhSecurePassword'
 Export-ModuleMember -Function 'Invoke-MhhSynchronized'
 Export-ModuleMember -Function 'Set-MhhManagedIdentityRoleMember'
 Export-ModuleMember -Function 'New-MhhStablePassword'
 Export-ModuleMember -Function 'Get-MhhStableHash'
+Export-ModuleMember -Function 'Get-MhhGroupName'
+Export-ModuleMember -Function 'Get-MhhDefaultLabGroup'
 Export-ModuleMember -Function 'Update-MhhToken'
 Export-ModuleMember -Function 'Invoke-MhhTofuCommand'
 Export-ModuleMember -Function 'Remove-MhhTofuWorkspace'

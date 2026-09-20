@@ -7,7 +7,7 @@
     # spawned via Start-Job inside those scripts (PSModulePath is inherited).
 
     RootModule        = 'MicrohackJobRunner.psm1'
-    ModuleVersion     = '1.8.0'
+    ModuleVersion     = '1.9.0'
     GUID              = 'b9b5f8c4-7a3e-4d4f-8e36-2c0a5d1c4e10'
 
     Author            = 'microhack-hub'
@@ -25,6 +25,8 @@
         'Set-MhhManagedIdentityRoleMember',
         'New-MhhStablePassword',
         'Get-MhhStableHash',
+        'Get-MhhGroupName',
+        'Get-MhhDefaultLabGroup',
         'Update-MhhToken',
         'Invoke-MhhTofuCommand',
         'Remove-MhhTofuWorkspace',
