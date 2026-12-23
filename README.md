@@ -31,6 +31,33 @@ The `latest` tag is a multi-platform image for `linux/amd64` and `linux/arm64`. 
   * [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/)
 
 
+## Testing MicroHack lab automation
+
+Start AdminPwsh from the lab's `labautomation` directory using the Docker command above. The image auto-loads `MicrohackJobRunner`, including in `Start-Job` processes. For a checkout without Docker, use PowerShell 7.4+ and `Import-Module .\modules\MicrohackJobRunner\MicrohackJobRunner.psd1` from the repository root, then change to your `labautomation` directory.
+
+Sign in with `Connect-AzAccount -UseDeviceAuthentication` and select a test subscription. If your scripts use Azure CLI or OpenTofu's default authentication, sign in to Azure CLI separately. **These helpers use real Azure resources.** Use a dedicated, disposable resource group: a region or variation change can delete and recreate the entire group, including its backups.
+
+```powershell
+$lab = @{
+    SubscriptionId      = (Get-AzContext).Subscription.Id
+    PreferredLocation   = @('swedencentral')
+    AllowedEntraUserIds = @((Get-AzADUser -SignedIn -ErrorAction Stop).Id)
+}
+$rg = "lab-local-$([guid]::NewGuid().ToString('N'))"
+New-AzResourceGroup -Name $rg -Location $lab.PreferredLocation[0] -ErrorAction Stop
+if (Test-Path .\shared-deploy-lab.ps1) { & .\shared-deploy-lab.ps1 @lab }
+& .\deploy-lab.ps1 @lab -DeploymentType resourcegroup -ResourceGroupName $rg
+```
+
+Use `Get-Command -Module MicrohackJobRunner` after import and `Get-Help <command> -Full` for the individual contracts. For an enabled global event hook, run it before the shared hook with all event participants.
+
+* `Update-MhhToken` reports local clients as skipped; it never signs you in. `New-MhhStablePassword` uses a random seed per module instance. Pass a private `-Secret` and the same subscription, resource group and purpose to reproduce a password across sessions.
+* `Get-MhhGroupName` requires `-EventId` or `MHH_EVENTID`. `Get-MhhDefaultLabGroup` uses `MHH_EVENTID` and looks up an existing Entra group by mail nickname; it never creates one.
+* `Set-MhhManagedIdentityRoleMember` requires `Connect-MgGraph -UseDeviceCode -Scopes 'Application.Read.All','RoleManagement.ReadWrite.Directory'`. It validates the whole batch before granting **Directory Readers** in your tenant. Local tests allow any top-level provider, so verify that your lab uses a supported provider before publishing it.
+* `Invoke-MhhTofuCommand` needs OpenTofu on `PATH` and `-ModulePath` on the first call and with `-Clean`. State and variables stay in a temporary workspace per subscription and resource group. Use `Remove-MhhTofuWorkspace` after teardown; it never removes your local Azure CLI login.
+* `Invoke-MhhDeploymentWithRegionFallback` skips the remaining variations when a region is blocked. For a SKU or quota failure, it tries another variation first. It waits up to 900 seconds by default to verify purged names are free before redeploying; adjust this with `-PurgeVerifyTimeoutSeconds`.
+* `Remove-MhhResourceGroup` targets the active Az subscription. It reports Fabric capacities but does not grant Fabric admin rights or delete tenant workspaces, pipelines or gateways. Clean those up separately before removing their Azure resources. Check `Errors`, `ManifestCaptured` and `SoftDeletedResidual` before redeploying.
+
 ## Helpful function to put into your profile
 Put the following content into your [Powershell Profile](https://learn.microsoft.com/en-us/powershell/scripting/learn/shell/creating-profiles?view=powershell-7.5):
 ```pwsh
